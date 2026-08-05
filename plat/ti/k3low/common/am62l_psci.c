@@ -14,17 +14,24 @@
 #include <lib/mmio.h>
 #include <lib/psci/psci.h>
 #include <plat/common/platform.h>
+#include <ti_clk.h>
 #include <ti_device_pm.h>
 #include <ti_sci.h>
 #include <ti_sci_protocol.h>
 
+#include <firewall.h>
+#include <k3_console.h>
 #include <k3_gicv3.h>
+#include <k3_lpm_ctrl.h>
 #include <platform_def.h>
 #include <ti_devices.h>
+#include <ti_plat_scmi_def.h>
 
 uintptr_t am62l_sec_entrypoint;
 uintptr_t am62l_sec_entrypoint_glob;
 void  __aligned(16) jump_to_atf_func(void *unused);
+
+const uint32_t am62l_lpm_state = TI_K3_SLEEP_MODE_DEEP_SLEEP;
 
 static int am62l_pwr_domain_on(u_register_t mpidr)
 {
@@ -108,12 +115,17 @@ static void am62l_pwr_down_domain(const psci_power_state_t *target_state)
 
 	core = plat_my_core_pos();
 
-	VERBOSE("%s: A53 CORE %d: OFF\n", __func__, core);
-	/*
-	 * Clocks already disabled in pwr_domain_off_early().
-	 * Only perform power domain operations here.
-	 */
-	ti_device_id_power_down(AM62LX_DEV_A53_0 + core);
+	/* System Suspend */
+	if (target_state->pwr_domain_state[PLAT_MAX_PWR_LVL] == PLAT_MAX_OFF_STATE) {
+		k3low_suspend_to_ram(am62l_lpm_state);
+	} else {
+		VERBOSE("%s: A53 CORE %d: OFF\n", __func__, core);
+		/*
+		 * Clocks already disabled in pwr_domain_off_early().
+		 * Only perform power domain operations here.
+		 */
+		ti_device_id_power_down(AM62LX_DEV_A53_0 + core);
+	}
 }
 
 void am62l_pwr_domain_on_finish(const psci_power_state_t *target_state)
@@ -154,6 +166,60 @@ static void am62l_system_reset(void)
 	ERROR("%s: Failed to reset device\n", __func__);
 }
 
+static void am62l_pwr_domain_suspend(const psci_power_state_t *target_state)
+{
+	const uint64_t context_save_addr = TIFS_LPM_SAVE_CTX;
+	uint32_t core;
+	uint32_t proc_id;
+
+	core = plat_my_core_pos();
+
+	assert(core < PLATFORM_CORE_COUNT);
+
+	proc_id = PLAT_PROC_START_ID + core;
+
+	/* Prevent interrupts from spuriously waking up this cpu */
+	k3_gic_cpuif_disable();
+	k3_gic_save_context();
+	ti_clks_suspend();
+	VERBOSE("Started Suspend Sequence in TF-A\n");
+	/* Isolate the I/Os to allow I/O Daisy chain wakeup */
+	k3low_lpm_set_io_isolation();
+	k3low_lpm_config_magic_words(am62l_lpm_state);
+	ti_sci_prepare_sleep(am62l_lpm_state, context_save_addr, 0U);
+	VERBOSE("Sent prepare message\n");
+	k3low_enable_wake_sources();
+	ti_sci_enter_sleep(proc_id, am62l_lpm_state, am62l_sec_entrypoint);
+	VERBOSE("Sent enter sleep message\n");
+}
+
+static void am62l_pwr_domain_suspend_finish(const psci_power_state_t *target_state)
+{
+	/* Update firewall configurations before releasing IO isolation */
+	update_fwl_configs();
+	/* Remove the I/O isolation */
+	k3low_lpm_unset_io_isolation();
+	/* Initialize the console to provide early debug support */
+	k3_console_setup();
+	k3low_disable_wake_sources();
+	k3_gic_restore_context();
+	k3_gic_cpuif_enable();
+	ti_init_scmi_server();
+	/* Re-copy LPM stub so the next suspend has a valid entry point */
+	k3low_lpm_stub_copy_to_sram();
+	ti_clks_resume();
+}
+
+static void am62l_get_sys_suspend_power_state(psci_power_state_t *req_state)
+{
+	unsigned int i;
+
+	/* System suspend */
+	for (i = MPIDR_AFFLVL0; i <= PLAT_MAX_PWR_LVL; i++) {
+		req_state->pwr_domain_state[i] = PLAT_MAX_OFF_STATE;
+	}
+}
+
 static plat_psci_ops_t am62l_plat_psci_ops = {
 	.pwr_domain_on = am62l_pwr_domain_on,
 	.pwr_domain_off_early = am62l_pwr_domain_off_early,
@@ -162,6 +228,9 @@ static plat_psci_ops_t am62l_plat_psci_ops = {
 	.pwr_domain_on_finish = am62l_pwr_domain_on_finish,
 	.system_reset = am62l_system_reset,
 	.system_off = am62l_system_off,
+	.pwr_domain_suspend = am62l_pwr_domain_suspend,
+	.pwr_domain_suspend_finish = am62l_pwr_domain_suspend_finish,
+	.get_sys_suspend_power_state = am62l_get_sys_suspend_power_state,
 };
 
 void  __aligned(16) jump_to_atf_func(void *unused)
