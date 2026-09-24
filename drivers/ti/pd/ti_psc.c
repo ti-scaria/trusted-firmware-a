@@ -24,39 +24,6 @@
 #include <ti_device_pm.h>
 #include <ti_psc.h>
 
-#define PSC_PTCMD		0x120U
-#define PSC_PTCMD_H		0x124U
-#define PSC_PTSTAT		0x128U
-#define PSC_PTSTAT_H		0x12CU
-#define PSC_PDSTAT_BASE		0x200U
-#define PSC_PDCTL_BASE		0x300U
-#define PSC_MDSTAT_BASE		0x800U
-#define PSC_MDCTL_BASE		0xa00U
-
-static inline uint32_t psc_reg(uint32_t base, uint32_t id)
-{
-	return base + (4U * id);
-}
-
-#define MDSTAT_STATE_MASK		0x3fU
-#define MDSTAT_BUSY_MASK		0x30U
-#define MDSTAT_STATE_SWRSTDISABLE	0x00U
-#define MDSTAT_STATE_SYNCRST		0x01U
-#define MDSTAT_STATE_DISABLE		0x02U
-#define MDSTAT_STATE_ENABLE		0x03U
-
-#define MDSTAT_MRSTDONE		BIT(11) /* Module reset done */
-#define MDSTAT_LRSTDONE		BIT(9)	/* Local reset done */
-
-#define MDCTL_RESET_ISO		BIT(12)		/* Enable reset isolation */
-#define MDCTL_LRST		BIT(8)		/* Assert local reset when 0 */
-
-#define PDSTAT_STATE_MASK		0x1fU
-
-#define PDCTL_STATE_MASK	BIT(0)
-#define PDCTL_STATE_OFF		0U
-#define PDCTL_STATE_ON		1U
-
 /* Timeout values for PSC state transitions */
 #define PSC_TRANSITION_TIMEOUT_US	10000U	/* 10ms timeout */
 #define PSC_TRANSITION_DELAY_US		100U	/* 100us delay between checks */
