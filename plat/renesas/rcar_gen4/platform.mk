@@ -106,6 +106,7 @@ GICV3_SUPPORT_GIC600 := 1
 USE_GIC_DRIVER := 3
 
 BL31_SOURCES	+=	${RCAR_GIC_SOURCES}				\
+			lib/aarch64/stack_utils.S			\
 			plat/common/plat_psci_common.c			\
 			plat/renesas/rcar_gen4/plat_topology.c		\
 			plat/renesas/rcar_gen4/aarch64/plat_helpers.S	\
@@ -115,7 +116,6 @@ BL31_SOURCES	+=	${RCAR_GIC_SOURCES}				\
 			plat/renesas/rcar_gen4/rcar_common.c		\
 			drivers/delay_timer/delay_timer.c		\
 			drivers/delay_timer/generic_delay_timer.c	\
-			drivers/renesas/common/pwrc/call_sram.S		\
 			drivers/renesas/common/scif/scif-common.c	\
 			drivers/renesas/common/timer/timer.c		\
 			drivers/renesas/rcar_gen4/pwrc/pwrc.c		\

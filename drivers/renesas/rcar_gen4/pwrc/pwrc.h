@@ -7,6 +7,8 @@
 #ifndef PWRC_H
 #define PWRC_H
 
+#include <lib/stack_utils.h>
+
 #ifndef __ASSEMBLER__
 void rcar_pwrc_disable_interrupt_wakeup(u_register_t mpidr);
 void rcar_pwrc_enable_interrupt_wakeup(u_register_t mpidr);
@@ -25,8 +27,5 @@ void plat_secondary_reset(void);
 int32_t rcar_pwrc_cpu_migrate_info(u_register_t *resident_cpu);
 bool rcar_pwrc_mpidr_is_boot_cpu(u_register_t mpidr);
 #endif /*__ASSEMBLER__*/
-
-extern uint32_t rcar_pwrc_switch_stack(uintptr_t jump, uintptr_t stack,
-				       void *arg);
 
 #endif /* PWRC_H */
