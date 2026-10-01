@@ -7,6 +7,8 @@
 #ifndef PWRC_H
 #define PWRC_H
 
+#include <lib/stack_utils.h>
+
 #define PPOFFR_OFF		0x0
 #define PPONR_OFF		0x4
 #define PCOFFR_OFF		0x8
@@ -73,8 +75,6 @@ void rcar_pwrc_init_suspend_to_ram(void);
 void rcar_pwrc_suspend_to_ram(void);
 #endif
 
-extern uint32_t rcar_pwrc_switch_stack(uintptr_t jump, uintptr_t stack,
-				       void *arg);
 #endif
 
 #endif /* PWRC_H */
