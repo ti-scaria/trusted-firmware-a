@@ -125,6 +125,7 @@ BL2_SOURCES	+=	${RCAR_GIC_SOURCES}				\
 BL31_SOURCES	+=	${RCAR_GIC_SOURCES}				\
 			lib/cpus/aarch64/cortex_a53.S			\
 			lib/cpus/aarch64/cortex_a57.S			\
+			lib/aarch64/stack_utils.S			\
 			plat/common/plat_psci_common.c			\
 			plat/renesas/common/plat_topology.c		\
 			plat/renesas/common/aarch64/plat_helpers.S	\
@@ -133,7 +134,6 @@ BL31_SOURCES	+=	${RCAR_GIC_SOURCES}				\
 			plat/renesas/common/plat_pm.c			\
 			drivers/renesas/common/console/rcar_printf.c	\
 			drivers/renesas/common/delay/micro_delay.c	\
-			drivers/renesas/common/pwrc/call_sram.S		\
 			drivers/renesas/common/pwrc/pwrc.c		\
 			drivers/renesas/common/timer/timer.c		\
 			drivers/renesas/common/common.c			\

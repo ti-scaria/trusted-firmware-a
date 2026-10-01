@@ -440,7 +440,7 @@ void rcar_pwrc_suspend_to_ram(void)
 	/* cache flush */
 	dcsw_op_all(DCCISW);
 
-	(void)rcar_pwrc_switch_stack(jump, stack, NULL);
+	(void)switch_stack(jump, stack, (uintptr_t)NULL);
 }
 
 void rcar_pwrc_code_copy_to_system_ram(void)
