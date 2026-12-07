@@ -42,6 +42,8 @@ $(eval $(call add_define,K3_SEC_PROXY_LITE))
 
 USE_COHERENT_MEM := 0
 
+PSCI_OS_INIT_MODE :=  1
+
 ifeq ($(DEBUG),1)
 $(warning )
 $(warning !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!)
