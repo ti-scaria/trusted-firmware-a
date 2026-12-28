@@ -275,8 +275,10 @@ int ti_sci_lpm_get_next_sys_mode(uint8_t *next_mode);
  * Low power mode identifiers as defined by the TISCI Firmware API Documentation
  * Chapter 2: Power Management: TISCI PM Low Power Mode API Documentation
  */
-
+#define TI_K3_SLEEP_MODE_DEEP_SLEEP 0x0U
+#define TI_K3_SLEEP_MODE_RTC_PLUS_DDR 0x6U
 #define TI_K3_SLEEP_MODE_RTC_ONLY 0x7U
+#define TI_K3_SLEEP_MODE_DSS_PLUS_DEEP_SLEEP 0x8U
 
 int ti_sci_encrypt_tfa(uint64_t src_tfa_addr, size_t src_tfa_len);
 

@@ -26,67 +26,6 @@
 #include <ti_clk_pll_16fft.h>
 #include <ti_container_of.h>
 
-/* PLL instance offset - each PLL instance is 0x1000 bytes apart */
-#define PLL_16FFT_INSTANCE_OFFSET		0x1000UL
-
-/* Register offsets */
-#define PLL_16FFT_CFG				0x08UL
-#define PLL_16FFT_CFG_PLL_TYPE_SHIFT		0UL
-#define PLL_16FFT_CFG_PLL_TYPE_MASK		(0x3UL << 0UL)
-#define PLL_16FFT_CFG_PLL_TYPE_FRAC2		0UL
-#define PLL_16FFT_CFG_PLL_TYPE_FRACF		1UL
-
-#define PLL_16FFT_LOCKKEY0			0x10UL
-#define PLL_16FFT_LOCKKEY0_VALUE		0x68EF3490UL
-
-#define PLL_16FFT_LOCKKEY1			0x14UL
-#define PLL_16FFT_LOCKKEY1_VALUE		0xD172BC5AUL
-
-#define PLL_16FFT_CTRL				0x20UL
-#define PLL_16FFT_CTRL_BYPASS_EN		BIT(31)
-#define PLL_16FFT_CTRL_BYP_ON_LOCKLOSS		BIT(16)
-#define PLL_16FFT_CTRL_PLL_EN			BIT(15)
-#define PLL_16FFT_CTRL_INTL_BYP_EN		BIT(8)
-#define PLL_16FFT_CTRL_CLK_4PH_EN		BIT(5)
-#define PLL_16FFT_CTRL_CLK_POSTDIV_EN		BIT(4)
-#define PLL_16FFT_CTRL_DSM_EN			BIT(1)
-#define PLL_16FFT_CTRL_DAC_EN			BIT(0)
-
-#define PLL_16FFT_STAT				0x24UL
-#define PLL_16FFT_STAT_LOCK			BIT(0)
-
-#define PLL_16FFT_FREQ_CTRL0			0x30UL
-#define PLL_16FFT_FREQ_CTRL0_FB_DIV_INT_SHIFT	0UL
-#define PLL_16FFT_FREQ_CTRL0_FB_DIV_INT_MSK	(0xfffUL << 0UL)
-
-#define PLL_16FFT_FREQ_CTRL1			0x34UL
-#define PLL_16FFT_FREQ_CTRL1_FB_DIV_FRAC_SHIFT	0UL
-#define PLL_16FFT_FREQ_CTRL1_FB_DIV_FRAC_MSK	(0xffffffUL << 0UL)
-#define PLL_16FFT_FREQ_CTRL1_FB_DIV_FRAC_BIT_CNT	24UL
-
-#define PLL_16FFT_DIV_CTRL			0x38UL
-#define PLL_16FFT_DIV_CTRL_POST_DIV2_SHIFT	24UL
-#define PLL_16FFT_DIV_CTRL_POST_DIV2_MASK	(0x7UL << 24UL)
-#define PLL_16FFT_DIV_CTRL_POST_DIV1_SHIFT	16UL
-#define PLL_16FFT_DIV_CTRL_POST_DIV1_MASK	(0x7UL << 16UL)
-#define PLL_16FFT_DIV_CTRL_REF_DIV_SHIFT	0UL
-#define PLL_16FFT_DIV_CTRL_REF_DIV_MASK		(0x3fUL << 0UL)
-
-#define PLL_16FFT_CAL_CTRL			0x60UL
-#define PLL_16FFT_CAL_CTRL_CAL_EN		BIT(31)
-#define PLL_16FFT_CAL_CTRL_FAST_CAL		BIT(20)
-#define PLL_16FFT_CAL_CTRL_CAL_CNT_SHIFT	16UL
-#define PLL_16FFT_CAL_CTRL_CAL_CNT_MASK		(0x7UL << 16UL)
-#define PLL_16FFT_CAL_CTRL_CAL_BYP		BIT(15)
-#define PLL_16FFT_CAL_CTRL_CAL_IN_SHIFT		0U
-#define PLL_16FFT_CAL_CTRL_CAL_IN_MASK		(0xFFFU << 0U)
-
-#define PLL_16FFT_CAL_STAT			0x64UL
-#define PLL_16FFT_CAL_STAT_CAL_LOCK		BIT(31)
-
-#define PLL_16FFT_HSDIV_CTRL			0x80UL
-#define PLL_16FFT_HSDIV_CTRL_CLKOUT_EN		BIT(15)
-
 /* Register accessor functions */
 static inline uint32_t ti_pll_16fft_read(const struct ti_clk_data_pll_16fft *pll,
 					 uint32_t reg)
@@ -1232,12 +1171,69 @@ static int32_t ti_clk_pll_16fft_init(struct ti_clk *clock_ptr)
 	return ti_clk_pll_16fft_init_internal(clock_ptr);
 }
 
+static int32_t clk_pll_16fft_suspend_save(struct ti_clk *clkp)
+{
+	const struct ti_clk_data_pll_16fft *pll;
+	const struct ti_clk_data_pll *data_pll;
+	bool pll_lock;
+
+	data_pll = ti_container_of(clkp->data, const struct ti_clk_data_pll,
+				   data);
+	pll = ti_container_of(data_pll, const struct ti_clk_data_pll_16fft,
+			      data_pll);
+
+	/*
+	 * Save the current VCO frequency computed from hardware registers.
+	 * If the PLL is not locked, save 0 to skip restore.
+	 */
+	pll_lock = ti_clk_pll_16fft_check_lock(pll);
+	if (pll_lock != true) {
+		clkp->saved_val = 0U;
+	} else {
+		clkp->saved_val = ti_clk_pll_16fft_get_freq_internal(clkp, 1U);
+	}
+
+	return 0;
+}
+
+static int32_t clk_pll_16fft_resume_restore(struct ti_clk *clkp)
+{
+	const struct ti_clk_data_pll_16fft *pll;
+	const struct ti_clk_data_pll *data_pll;
+	bool changed;
+	bool is_bypass;
+	uint32_t freq;
+
+	if (clkp->saved_val == 0U) {
+		return 0;
+	}
+
+	data_pll = ti_container_of(clkp->data, const struct ti_clk_data_pll,
+				   data);
+	pll = ti_container_of(data_pll, const struct ti_clk_data_pll_16fft,
+			      data_pll);
+
+	/* Only reprogram if the PLL came up in bypass after resume */
+	is_bypass = ti_clk_pll_16fft_is_bypass(pll);
+	if (is_bypass != true) {
+		return 0;
+	}
+
+	freq = ti_clk_pll_16fft_set_freq(clkp, clkp->saved_val,
+					 clkp->saved_val, clkp->saved_val,
+					 &changed);
+
+	return (freq != 0U) ? 0 : -EFAULT;
+}
+
 const struct ti_clk_drv ti_clk_drv_pll_16fft = {
 	.init = ti_clk_pll_16fft_init,
 	.get_freq = ti_clk_pll_16fft_get_freq,
 	.set_freq = ti_clk_pll_16fft_set_freq,
 	.get_state = ti_clk_pll_16fft_get_state,
 	.set_state = ti_clk_pll_16fft_set_state,
+	.suspend_save	= clk_pll_16fft_suspend_save,
+	.resume_restore = clk_pll_16fft_resume_restore,
 };
 
 static uint32_t ti_clk_pll_16fft_postdiv_set_freq(struct ti_clk *clock_ptr,
@@ -1532,11 +1528,55 @@ static int32_t ti_clk_pll_16fft_hsdiv_init(struct ti_clk *clkp)
 	return 0;
 }
 
+/*
+ * Save the full HSDIV control register (divider value + CLKOUT_EN) before
+ * entering low power mode so it can be conditionally restored on resume.
+ */
+static int32_t ti_clk_pll_16fft_hsdiv_suspend_save(struct ti_clk *clkp)
+{
+	const struct ti_clk_data_div *data_div;
+	const struct ti_clk_data_div_reg *data_reg;
+
+	data_div = ti_container_of(clkp->data, const struct ti_clk_data_div,
+				   data);
+	data_reg = ti_container_of(data_div, const struct ti_clk_data_div_reg,
+				   data_div);
+	clkp->saved_val = mmio_read_32((uintptr_t)data_reg->reg);
+
+	return 0;
+}
+
+/*
+ * Restore the HSDIV control register to its pre-suspend value if the hardware
+ * state has changed after resume (e.g. PLL re-lock altered the divider).
+ */
+static int32_t ti_clk_pll_16fft_hsdiv_resume_restore(struct ti_clk *clkp)
+{
+	const struct ti_clk_data_div *data_div;
+	const struct ti_clk_data_div_reg *data_reg;
+	uint32_t hsdiv_ctrl;
+
+	data_div = ti_container_of(clkp->data, const struct ti_clk_data_div,
+				   data);
+	data_reg = ti_container_of(data_div, const struct ti_clk_data_div_reg,
+				   data_div);
+
+	hsdiv_ctrl = mmio_read_32((uintptr_t)data_reg->reg);
+
+	if (clkp->saved_val != hsdiv_ctrl) {
+		mmio_write_32((uintptr_t)data_reg->reg, clkp->saved_val);
+	}
+
+	return 0;
+}
+
 const struct ti_clk_drv_div ti_clk_drv_div_pll_16fft_hsdiv = {
 	.drv = {
 		.init = ti_clk_pll_16fft_hsdiv_init,
 		.get_freq = ti_clk_div_get_freq,
 		.set_freq = ti_clk_pll_16fft_hsdiv_set_freq,
+		.suspend_save	= ti_clk_pll_16fft_hsdiv_suspend_save,
+		.resume_restore = ti_clk_pll_16fft_hsdiv_resume_restore,
 	},
 	.set_div = ti_clk_div_reg_set_div,
 	.get_div = ti_clk_div_reg_get_div,
@@ -1547,6 +1587,8 @@ const struct ti_clk_drv_div ti_clk_drv_div_pll_16fft_postdiv_hsdiv = {
 		.set_freq = ti_clk_div_set_freq,
 		.get_freq = ti_clk_div_get_freq,
 		.init = ti_clk_pll_16fft_hsdiv_init,
+		.suspend_save	= ti_clk_pll_16fft_hsdiv_suspend_save,
+		.resume_restore = ti_clk_pll_16fft_hsdiv_resume_restore,
 	},
 	.set_div = ti_clk_div_reg_set_div,
 	.get_div = ti_clk_div_reg_get_div,
