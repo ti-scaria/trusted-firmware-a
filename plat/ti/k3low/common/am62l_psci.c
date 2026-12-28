@@ -13,6 +13,7 @@
 #include <lib/el3_runtime/cpu_data.h>
 #include <lib/mmio.h>
 #include <lib/psci/psci.h>
+#include <lib/spinlock.h>
 #include <plat/common/platform.h>
 #include <ti_clk.h>
 #include <ti_device_pm.h>
@@ -27,11 +28,30 @@
 #include <ti_devices.h>
 #include <ti_plat_scmi_def.h>
 
+/* LPM state identifiers passed from kernel via PSCI cpu_suspend */
+#define LPM_PSTATE_DSS_DEEPSLEEP		0x2012236U  /* DeepSleep with DSS system ON */
+#define LPM_PSTATE_DEEPSLEEP			0x2012235U  /* Shallow, more wakeup sources */
+#define LPM_PSTATE_RTC_DDR			0x2012234U  /* Deep, RTC wakeup only */
+#define LPM_PSTATE_SECONDARY_CPU_SUSPEND	0x0012233U  /* Non-primary CPU suspend marker */
+
 uintptr_t am62l_sec_entrypoint;
 uintptr_t am62l_sec_entrypoint_glob;
 void  __aligned(16) jump_to_atf_func(void *unused);
 
-const uint32_t am62l_lpm_state = TI_K3_SLEEP_MODE_DEEP_SLEEP;
+/*
+ * s2idle state shared between the cores.
+ *
+ * The first core suspends through CPU_SUSPEND and only sets its in_s2idle
+ * entry. The LPM mode is selected by the core that makes the system level
+ * suspend call, which sets am62l_lpm_state. Until that happens the suspend
+ * of the other core is denied in pwr_domain_validate_suspend(), and both
+ * cores can proceed once am62l_lpm_state is valid.
+ *
+ * in_s2idle[] and am62l_lpm_state are protected by am62l_lpm_lock.
+ */
+static bool in_s2idle[PLATFORM_CORE_COUNT];
+static uint32_t am62l_lpm_state = TI_K3_SLEEP_MODE_INVALID;
+static spinlock_t am62l_lpm_lock;
 
 static int am62l_pwr_domain_on(u_register_t mpidr)
 {
@@ -116,7 +136,7 @@ static void am62l_pwr_down_domain(const psci_power_state_t *target_state)
 	core = plat_my_core_pos();
 
 	/* System Suspend */
-	if (target_state->pwr_domain_state[PLAT_MAX_PWR_LVL] == PLAT_MAX_OFF_STATE) {
+	if ((core == 0) && (am62l_lpm_state != TI_K3_SLEEP_MODE_INVALID)) {
 		k3low_suspend_to_ram(am62l_lpm_state);
 	} else {
 		VERBOSE("%s: A53 CORE %d: OFF\n", __func__, core);
@@ -166,6 +186,59 @@ static void am62l_system_reset(void)
 	ERROR("%s: Failed to reset device\n", __func__);
 }
 
+static int am62l_validate_power_state(unsigned int power_state,
+				   psci_power_state_t *req_state)
+{
+	unsigned int pwr_lvl = psci_get_pstate_pwrlvl(power_state);
+	unsigned int pstate = psci_get_pstate_type(power_state);
+	unsigned int core = plat_my_core_pos();
+	uint32_t lpm_state = TI_K3_SLEEP_MODE_INVALID;
+	unsigned int i;
+
+	if (pwr_lvl > PLAT_MAX_PWR_LVL) {
+		return PSCI_E_INVALID_PARAMS;
+	}
+
+	if (pstate == PSTATE_TYPE_POWERDOWN) {
+		/* Decode and validate the request before any state is modified */
+		switch (power_state) {
+		case LPM_PSTATE_DSS_DEEPSLEEP:
+			INFO("%s: (core %u): DSS Deep Sleep: 0x%x\n", __func__, core, power_state);
+			lpm_state = TI_K3_SLEEP_MODE_DSS_PLUS_DEEP_SLEEP;
+			break;
+		case LPM_PSTATE_DEEPSLEEP:
+			INFO("%s: (core %u): Deep Sleep: 0x%x\n", __func__, core, power_state);
+			lpm_state = TI_K3_SLEEP_MODE_DEEP_SLEEP;
+			break;
+		case LPM_PSTATE_RTC_DDR:
+			INFO("%s: (core %u): RTC+DDR: 0x%x\n", __func__, core, power_state);
+			lpm_state = TI_K3_SLEEP_MODE_RTC_PLUS_DDR;
+			break;
+		case LPM_PSTATE_SECONDARY_CPU_SUSPEND:
+			INFO("%s: (core %u): Secondary CPU validate: 0x%x\n", __func__, core, power_state);
+			break;
+		default:
+			ERROR("%s: (core %u): invalid power state 0x%x\n", __func__, core, power_state);
+			return PSCI_E_INVALID_PARAMS;
+		}
+
+		for (i = MPIDR_AFFLVL0; i <= pwr_lvl; i++) {
+			req_state->pwr_domain_state[i] = PLAT_MAX_OFF_STATE;
+		}
+
+		spin_lock(&am62l_lpm_lock);
+		in_s2idle[core] = true;
+		if (lpm_state != TI_K3_SLEEP_MODE_INVALID) {
+			am62l_lpm_state = lpm_state;
+		}
+		spin_unlock(&am62l_lpm_lock);
+	}
+#if PSCI_OS_INIT_MODE
+	req_state->last_at_pwrlvl = pwr_lvl;
+#endif
+	return PSCI_E_SUCCESS;
+}
+
 static void am62l_pwr_domain_suspend(const psci_power_state_t *target_state)
 {
 	const uint64_t context_save_addr = TIFS_LPM_SAVE_CTX;
@@ -177,6 +250,14 @@ static void am62l_pwr_domain_suspend(const psci_power_state_t *target_state)
 	assert(core < PLATFORM_CORE_COUNT);
 
 	proc_id = PLAT_PROC_START_ID + core;
+
+	spin_lock(&am62l_lpm_lock);
+	if (in_s2idle[core]) {
+		INFO("%s: mode = %u\n", __func__, am62l_lpm_state);
+	} else {
+		am62l_lpm_state = TI_K3_SLEEP_MODE_DEEP_SLEEP;
+	}
+	spin_unlock(&am62l_lpm_lock);
 
 	/* Prevent interrupts from spuriously waking up this cpu */
 	k3_gic_cpuif_disable();
@@ -195,6 +276,11 @@ static void am62l_pwr_domain_suspend(const psci_power_state_t *target_state)
 
 static void am62l_pwr_domain_suspend_finish(const psci_power_state_t *target_state)
 {
+	uint32_t core;
+	core = plat_my_core_pos();
+
+	assert(core < PLATFORM_CORE_COUNT);
+
 	/* Update firewall configurations before releasing IO isolation */
 	update_fwl_configs();
 	/* Remove the I/O isolation */
@@ -208,6 +294,14 @@ static void am62l_pwr_domain_suspend_finish(const psci_power_state_t *target_sta
 	/* Re-copy LPM stub so the next suspend has a valid entry point */
 	k3low_lpm_stub_copy_to_sram();
 	ti_clks_resume();
+
+	/*
+	 * Reset synchronization variables for next suspend cycle.
+	 */
+	spin_lock(&am62l_lpm_lock);
+	am62l_lpm_state = TI_K3_SLEEP_MODE_INVALID;
+	in_s2idle[core] = false;
+	spin_unlock(&am62l_lpm_lock);
 }
 
 static void am62l_get_sys_suspend_power_state(psci_power_state_t *req_state)
@@ -231,6 +325,7 @@ static plat_psci_ops_t am62l_plat_psci_ops = {
 	.pwr_domain_suspend = am62l_pwr_domain_suspend,
 	.pwr_domain_suspend_finish = am62l_pwr_domain_suspend_finish,
 	.get_sys_suspend_power_state = am62l_get_sys_suspend_power_state,
+	.validate_power_state = am62l_validate_power_state,
 };
 
 void  __aligned(16) jump_to_atf_func(void *unused)
