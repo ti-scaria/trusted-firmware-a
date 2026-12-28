@@ -9,9 +9,12 @@
 
 #include <arch_helpers.h>
 #include <common/debug.h>
+#include <drivers/arm/gicv3.h>
 #include <drivers/delay_timer.h>
+#include <lib/cassert.h>
 #include <lib/el3_runtime/cpu_data.h>
 #include <lib/mmio.h>
+#include <lib/mmio_poll.h>
 #include <lib/psci/psci.h>
 #include <lib/spinlock.h>
 #include <plat/common/platform.h>
@@ -27,12 +30,21 @@
 #include <platform_def.h>
 #include <ti_devices.h>
 #include <ti_plat_scmi_def.h>
+#include <ti_psc.h>
 
 /* LPM state identifiers passed from kernel via PSCI cpu_suspend */
 #define LPM_PSTATE_DSS_DEEPSLEEP		0x2012236U  /* DeepSleep with DSS system ON */
 #define LPM_PSTATE_DEEPSLEEP			0x2012235U  /* Shallow, more wakeup sources */
 #define LPM_PSTATE_RTC_DDR			0x2012234U  /* Deep, RTC wakeup only */
 #define LPM_PSTATE_SECONDARY_CPU_SUSPEND	0x0012233U  /* Non-primary CPU suspend marker */
+
+/* s2idle parks and resumes exactly one secondary core (core 1) */
+CASSERT(PLATFORM_CORE_COUNT == 2U, am62l_s2idle_requires_two_cores);
+
+#define SECONDARY_CORE		1U
+#define PSC_CORE_1_MDSTAT	(0x8A4U)
+#define CORE_OFF_POLL_TIMEOUT	100000U
+#define RTC_WAKEUP_IRQN		60U
 
 uintptr_t am62l_sec_entrypoint;
 uintptr_t am62l_sec_entrypoint_glob;
@@ -239,11 +251,29 @@ static int am62l_validate_power_state(unsigned int power_state,
 	return PSCI_E_SUCCESS;
 }
 
+static int am62l_pwr_domain_validate_suspend(const psci_power_state_t *target_state)
+{
+	uint32_t core = plat_my_core_pos();
+	int ret = PSCI_E_SUCCESS;
+
+	spin_lock(&am62l_lpm_lock);
+	if (in_s2idle[core] && (am62l_lpm_state == TI_K3_SLEEP_MODE_INVALID)) {
+		/* LPM mode not selected yet: deny, the OS will retry */
+		in_s2idle[core] = false;
+		ret = PSCI_E_DENIED;
+	}
+	spin_unlock(&am62l_lpm_lock);
+
+	return ret;
+}
+
 static void am62l_pwr_domain_suspend(const psci_power_state_t *target_state)
 {
 	const uint64_t context_save_addr = TIFS_LPM_SAVE_CTX;
 	uint32_t core;
 	uint32_t proc_id;
+	uint32_t core_1_mdstat;
+	int ret = 0;
 
 	core = plat_my_core_pos();
 
@@ -251,8 +281,26 @@ static void am62l_pwr_domain_suspend(const psci_power_state_t *target_state)
 
 	proc_id = PLAT_PROC_START_ID + core;
 
+	if (core != 0U) {
+		INFO("\n%s: A53 CORE: %u suspend\n", __func__, core);
+		ti_device_id_disable_clocks(AM62LX_DEV_A53_0 + core);
+		k3_gic_cpuif_disable();
+		return;
+	}
+
+	ret = mmio_read_32_poll_timeout(K3_MAIN_PSC_BASE + PSC_CORE_1_MDSTAT,
+					core_1_mdstat,
+					(core_1_mdstat & MDSTAT_STATE_MASK) == MDSTAT_STATE_SWRSTDISABLE,
+					CORE_OFF_POLL_TIMEOUT);
+	if (ret != 0) {
+		/* Suspending with core 1 still running is not recoverable */
+		ERROR("%s: timeout waiting for core 1\n", __func__);
+		panic();
+	}
+
 	spin_lock(&am62l_lpm_lock);
 	if (in_s2idle[core]) {
+		k3_gic_its_save();
 		INFO("%s: mode = %u\n", __func__, am62l_lpm_state);
 	} else {
 		am62l_lpm_state = TI_K3_SLEEP_MODE_DEEP_SLEEP;
@@ -276,10 +324,58 @@ static void am62l_pwr_domain_suspend(const psci_power_state_t *target_state)
 
 static void am62l_pwr_domain_suspend_finish(const psci_power_state_t *target_state)
 {
+	bool s2idle, core1_s2idle;
 	uint32_t core;
 	core = plat_my_core_pos();
 
 	assert(core < PLATFORM_CORE_COUNT);
+
+	if (core == SECONDARY_CORE) {
+		/*
+		 * Secondary core (core 1) resume synchronization:
+		 *
+		 * During s2idle resume, if core 1 returns
+		 * to the kernel before core 0 has fully completed
+		 * its resume sequence, the kernel may incorrectly
+		 * put core 1 back to sleep, causing a deadlock.
+		 *
+		 * Core 1 waits here in EL3 via WFI until
+		 * an IPI (SGI) arrives from the kernel, signaling
+		 * that core 0's resume is complete.
+		 */
+		u_register_t scr;
+
+		/* Restore per-CPU GIC redistributor and CPU interface */
+		gicv3_cpuif_enable(core);
+
+		/* Enable Group 1 NS interrupts at the CPU interface */
+		write_icc_igrpen1_el3(read_icc_igrpen1_el3() |
+				IGRPEN1_EL3_ENABLE_G1NS_BIT);
+		isb();
+
+		/*
+		 * Route IRQ and FIQ to EL3 so the pending NS SGI
+		 * generates a physical WFI wake-up event.
+		 */
+		scr = read_scr_el3();
+		write_scr_el3(scr | SCR_IRQ_BIT | SCR_FIQ_BIT);
+		isb();
+		dsb();
+
+		/* Wait for IPI from kernel */
+		wfi();
+
+		/* Restore SCR_EL3 to original value */
+		write_scr_el3(scr);
+		isb();
+
+		spin_lock(&am62l_lpm_lock);
+		in_s2idle[core] = false;
+		spin_unlock(&am62l_lpm_lock);
+
+		INFO("Core 1 resumed\n");
+		return;
+	}
 
 	/* Update firewall configurations before releasing IO isolation */
 	update_fwl_configs();
@@ -294,6 +390,24 @@ static void am62l_pwr_domain_suspend_finish(const psci_power_state_t *target_sta
 	/* Re-copy LPM stub so the next suspend has a valid entry point */
 	k3low_lpm_stub_copy_to_sram();
 	ti_clks_resume();
+
+	spin_lock(&am62l_lpm_lock);
+	s2idle = in_s2idle[core];
+	core1_s2idle = in_s2idle[SECONDARY_CORE];
+	spin_unlock(&am62l_lpm_lock);
+
+	if (s2idle) {
+		gicv3_set_spi_routing(RTC_WAKEUP_IRQN, GICV3_IRM_ANY, 0U);
+		gicv3_enable_interrupt(RTC_WAKEUP_IRQN, 0U);
+		write_icc_igrpen1_el3(read_icc_igrpen1_el3() |
+				IGRPEN1_EL3_ENABLE_G1NS_BIT);
+		gicv3_set_interrupt_pending(RTC_WAKEUP_IRQN, 0U);
+		k3_gic_its_restore();
+		/* Resume core-1 if it was in s2idle */
+		if (core1_s2idle) {
+			am62l_pwr_domain_on(SECONDARY_CORE);
+		}
+	}
 
 	/*
 	 * Reset synchronization variables for next suspend cycle.
@@ -326,6 +440,7 @@ static plat_psci_ops_t am62l_plat_psci_ops = {
 	.pwr_domain_suspend_finish = am62l_pwr_domain_suspend_finish,
 	.get_sys_suspend_power_state = am62l_get_sys_suspend_power_state,
 	.validate_power_state = am62l_validate_power_state,
+	.pwr_domain_validate_suspend = am62l_pwr_domain_validate_suspend,
 };
 
 void  __aligned(16) jump_to_atf_func(void *unused)
