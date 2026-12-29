@@ -27,9 +27,14 @@
 #include <k3_gicv3.h>
 #include <k3_lpm_ctrl.h>
 #include <platform_def.h>
+#include <standby.h>
 #include <ti_devices.h>
 #include <ti_plat_scmi_def.h>
 #include <ti_psc.h>
+
+/* Standby state identifiers passed from kernel via PSCI cpu_suspend */
+#define STANDBY_LOW_LATENCY	0x1000021U  /* Low latency standby */
+#define STANDBY_LOW_POWER	0x1000031U  /* Low power standby */
 
 /* LPM state identifiers passed from kernel via PSCI cpu_suspend */
 #define LPM_PSTATE_DSS_DEEPSLEEP		0x2012236U  /* DeepSleep with DSS system ON */
@@ -54,6 +59,29 @@ void  __aligned(16) jump_to_atf_func(void *unused);
  */
 static volatile bool in_s2idle[PLATFORM_CORE_COUNT];
 static volatile uint32_t am62l_lpm_state = TI_K3_SLEEP_MODE_INVALID;
+
+/* Standby mode requested by each core, set only by the core itself */
+static uint32_t am62l_standby_state[PLATFORM_CORE_COUNT];
+
+static void am62l_cpu_standby(plat_local_state_t cpu_state)
+{
+	u_register_t scr;
+
+	/* cpu_state is provided by the PSCI framework but this
+	 * implementation only needs WFI regardless of the requested state. */
+	(void)cpu_state;
+
+	scr = read_scr_el3();
+	/* Enable the Non secure interrupt to wake the CPU */
+	write_scr_el3(scr | SCR_IRQ_BIT | SCR_FIQ_BIT);
+	isb();
+	/* dsb is good practice before using wfi to enter low power states */
+	dsb();
+	/* Enter standby state */
+	wfi();
+	/* Restore SCR */
+	write_scr_el3(scr);
+}
 
 static int am62l_pwr_domain_on(u_register_t mpidr)
 {
@@ -195,14 +223,31 @@ static int am62l_validate_power_state(unsigned int power_state,
 	unsigned int pstate = psci_get_pstate_type(power_state);
 	unsigned int core = plat_my_core_pos();
 	uint32_t lpm_state = TI_K3_SLEEP_MODE_INVALID;
+	uint32_t standby_state = AM62L_STANDBY_MODE_NONE;
+	plat_local_state_t local_state;
 	unsigned int i;
 
 	if (pwr_lvl > PLAT_MAX_PWR_LVL) {
 		return PSCI_E_INVALID_PARAMS;
 	}
 
-	if (pstate == PSTATE_TYPE_POWERDOWN) {
-		/* Decode and validate the request before any state is modified */
+	/* Decode and validate the request before any state is modified */
+	if (pstate == PSTATE_TYPE_STANDBY) {
+		switch (power_state) {
+		case STANDBY_LOW_LATENCY:
+			INFO("%s: (core %u): Low Latency standby: 0x%x\n", __func__, core, power_state);
+			standby_state = AM62L_STANDBY_MODE_LOW_LATENCY;
+			break;
+		case STANDBY_LOW_POWER:
+			INFO("%s: (core %u): Low Power standby: 0x%x\n", __func__, core, power_state);
+			standby_state = AM62L_STANDBY_MODE_LOW_POWER;
+			break;
+		default:
+			ERROR("%s: (core %u): invalid standby state 0x%x\n", __func__, core, power_state);
+			return PSCI_E_INVALID_PARAMS;
+		}
+		local_state = PLAT_MAX_RET_STATE;
+	} else {
 		switch (power_state) {
 		case LPM_PSTATE_DSS_DEEPSLEEP:
 			INFO("%s: (core %u): DSS Deep Sleep: 0x%x\n", __func__, core, power_state);
@@ -223,11 +268,16 @@ static int am62l_validate_power_state(unsigned int power_state,
 			ERROR("%s: (core %u): invalid power state 0x%x\n", __func__, core, power_state);
 			return PSCI_E_INVALID_PARAMS;
 		}
+		local_state = PLAT_MAX_OFF_STATE;
+	}
 
-		for (i = MPIDR_AFFLVL0; i <= pwr_lvl; i++) {
-			req_state->pwr_domain_state[i] = PLAT_MAX_OFF_STATE;
-		}
+	for (i = MPIDR_AFFLVL0; i <= pwr_lvl; i++) {
+		req_state->pwr_domain_state[i] = local_state;
+	}
 
+	if (pstate == PSTATE_TYPE_STANDBY) {
+		am62l_standby_state[core] = standby_state;
+	} else {
 		in_s2idle[core] = true;
 		if (lpm_state != TI_K3_SLEEP_MODE_INVALID) {
 			am62l_lpm_state = lpm_state;
@@ -266,6 +316,11 @@ static void am62l_pwr_domain_suspend(const psci_power_state_t *target_state)
 	assert(core < PLATFORM_CORE_COUNT);
 
 	proc_id = PLAT_PROC_START_ID + core;
+
+	if (target_state->pwr_domain_state[MPIDR_AFFLVL0] == PLAT_MAX_RET_STATE) {
+		am62l_enter_standby(core, am62l_standby_state[core]);
+		return;
+	}
 
 	if (core != 0U) {
 		INFO("\n%s: A53 CORE: %u suspend\n", __func__, core);
@@ -313,6 +368,11 @@ static void am62l_pwr_domain_suspend_finish(const psci_power_state_t *target_sta
 	core = plat_my_core_pos();
 
 	assert(core < PLATFORM_CORE_COUNT);
+
+	if (target_state->pwr_domain_state[MPIDR_AFFLVL0] == PLAT_MAX_RET_STATE) {
+		am62l_exit_standby(core);
+		return;
+	}
 
 	if (core == SECONDARY_CORE) {
 		/*
@@ -407,6 +467,7 @@ static void am62l_get_sys_suspend_power_state(psci_power_state_t *req_state)
 }
 
 static plat_psci_ops_t am62l_plat_psci_ops = {
+	.cpu_standby = am62l_cpu_standby,
 	.pwr_domain_on = am62l_pwr_domain_on,
 	.pwr_domain_off_early = am62l_pwr_domain_off_early,
 	.pwr_domain_off = am62l_pwr_domain_off,

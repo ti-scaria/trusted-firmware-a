@@ -98,6 +98,7 @@ K3_LPDDR4_SOURCES	+= \
 
 K3_PSCI_SOURCES		+= \
 				${PLAT_PATH}/common/am62l_psci.c \
+				${PLAT_PATH}/common/drivers/lpm/standby.c \
 
 K3_TI_SCI_TRANSPORT	:= \
 				drivers/ti/ipc/mailbox.c \
@@ -127,6 +128,7 @@ BL31_SOURCES		+= \
 				${PLAT_PATH}/common/scmi/ti_scmi_clk_data.c	\
 				${PLAT_PATH}/common/scmi/ti_scmi_pd_data.c	\
 				${PLAT_PATH}/common/am62l_bl31_setup.c \
+				${PLAT_PATH}/common/am62l_psc_minimal.c \
 				${PLAT_PATH}/common/am62l_topology.c \
 				${PLAT_PATH}/common/drivers/firewall/firewall_config.c \
 				plat/ti/common/ti_svc.c		\
